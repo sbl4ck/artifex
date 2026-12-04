@@ -40,6 +40,11 @@
   .\setup-windows.cmd -Start
   .\setup-windows.cmd -Logs
   .\setup-windows.cmd -Uninstall
+
+.EXAMPLE
+  .\update-windows.cmd
+  .\update-windows.cmd -Rollback
+  Update to the latest version (this branch plus the original project), or go back.
 #>
 [CmdletBinding()]
 param(
@@ -65,6 +70,12 @@ param(
   [switch]$Stop,
   [switch]$Logs,
   [switch]$Uninstall,
+  # Updates: pull this branch and the original project, rebuild, restart (update-windows.cmd).
+  [switch]$Update,
+  # Go back to the version before the last update.
+  [switch]$Rollback,
+  # Rebuild and restart the current code without updating it.
+  [switch]$Rebuild,
   # Internal: set when setup resumes after the restart that installing WSL may need.
   [switch]$Resumed
 )
@@ -86,6 +97,12 @@ $OllamaDir   = Join-Path $env:LOCALAPPDATA 'Programs\Ollama'
 $WslConfig   = Join-Path $env:USERPROFILE '.wslconfig'
 $WinOllamaMarker = Join-Path $DataRoot 'uses-windows-ollama'
 $LogFile     = Join-Path $DataRoot 'setup.log'
+$LastGoodFile = Join-Path $DataRoot 'last-good-commit'
+# Where updates come from: this setup branch, then the original project.
+$ForkUrl        = 'https://github.com/sbl4ck/artifex.git'
+$ForkBranch     = 'amd-gpu-artifex-deez-nutz'
+$UpstreamUrl    = 'https://github.com/sebastian93921/ARTIFEX.git'
+$UpstreamBranch = 'main'
 
 # Any unexpected error: say what and where, point at the log, and keep the window readable.
 trap {
@@ -360,12 +377,214 @@ function Stop-Artifex {
   }
 }
 
+# Copy this folder into the Linux environment. tar streams the files over stdin, so no Windows
+# drive has to be mounted inside. The file list is built here because Windows tar applies
+# --exclude patterns at every folder level (excluding "./artifex" also dropped cmd/artifex).
+# A list of copied files is kept, so files that an update deleted are removed inside too.
+function Copy-ToWsl {
+  $root = (Resolve-Path -LiteralPath $RepoDir).Path.TrimEnd('\')
+  $skipTop = @('data', 'artifex', 'artifex.exe', 'config.json', 'dist', '.toolchain', '.artifex',
+               'server\webui\dist', 'web\out', 'web\.next')
+  $files = New-Object System.Collections.Generic.List[string]
+  $dirs = New-Object System.Collections.Generic.Stack[string]
+  $dirs.Push($root)
+  while ($dirs.Count -gt 0) {
+    foreach ($item in @(Get-ChildItem -LiteralPath $dirs.Pop() -Force)) {
+      $rel = $item.FullName.Substring($root.Length + 1)
+      if ($skipTop -contains $rel) { continue }
+      if ($item.PSIsContainer) {
+        if ($item.Name -eq 'node_modules') { continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $dirs.Push($item.FullName)
+      } else {
+        $files.Add($rel.Replace('\', '/'))
+      }
+    }
+  }
+  $listFile = [IO.Path]::GetTempFileName()
+  [IO.File]::WriteAllLines($listFile, $files.ToArray(), (New-Object Text.UTF8Encoding $false))
+  Info "Copying $($files.Count) files"
+  & cmd.exe /d /c "tar.exe -cf - -C `"$root`" -T `"$listFile`" | wsl.exe -d $Distro -u $LinuxUser --cd ~ -- tar --warning=no-unknown-keyword -xf - -C $AppDir"
+  $copyRc = $LASTEXITCODE
+  Remove-Item $listFile -Force -ErrorAction SilentlyContinue
+  if ($copyRc -ne 0) { Fail 'Copying the files failed.' }
+  # Catch an incomplete copy here rather than as a confusing build error later.
+  if ((Invoke-WslScript $LinuxUser "test -f $AppDir/setup.sh && test -f $AppDir/cmd/artifex/main.go && test -f $AppDir/web/package.json" -Silent) -ne 0) {
+    Fail 'The copy into the Linux environment is incomplete (setup.sh, cmd/artifex or web is missing). Re-extract the ZIP into a new folder and run setup again.'
+  }
+  $prep = "cd $AppDir`nmkdir -p .artifex`ncat > .artifex/copied-files.new <<'ARTIFEX_MANIFEST'`n" +
+          ($files -join "`n") + "`nARTIFEX_MANIFEST`n" + @'
+export LC_ALL=C
+if [ -f .artifex/copied-files.txt ]; then
+  sort -u .artifex/copied-files.txt > .artifex/copied-files.old
+  sort -u .artifex/copied-files.new > .artifex/copied-files.cur
+  comm -23 .artifex/copied-files.old .artifex/copied-files.cur | while IFS= read -r f; do
+    case "$f" in ''|/*|../*|*/../*) continue ;; esac
+    rm -f -- "$f"
+  done
+  rm -f .artifex/copied-files.old .artifex/copied-files.cur
+fi
+mv .artifex/copied-files.new .artifex/copied-files.txt
+# Windows checkouts can lose exec bits or gain CRLF line endings on shell scripts.
+find . -path ./web/node_modules -prune -o -name '*.sh' -type f -print0 | xargs -0 -r sed -i 's/\r$//'
+find . -path ./web/node_modules -prune -o -name '*.sh' -type f -print0 | xargs -0 -r chmod +x
+'@
+  if ((Invoke-WslScript $LinuxUser $prep) -ne 0) { Fail 'Preparing the copied files failed.' }
+  Ok "Copied to $AppDir"
+}
+
+# --- updates ---
+function Get-GitExe {
+  $cmd = Get-Command git.exe -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  foreach ($p in @("$env:ProgramFiles\Git\cmd\git.exe", "$env:LOCALAPPDATA\Programs\Git\cmd\git.exe")) {
+    if (Test-Path $p) { return $p }
+  }
+  return $null
+}
+
+function Install-GitIfMissing {
+  $script:GitExe = Get-GitExe
+  if ($script:GitExe) { return }
+  Info 'Installing Git for Windows (updates need it)'
+  if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+    Quiet winget.exe install --id Git.Git -e --silent --accept-package-agreements --accept-source-agreements | Out-Null
+  }
+  $script:GitExe = Get-GitExe
+  if (-not $script:GitExe) { Fail 'Git is needed for updates. Install it from https://git-scm.com/download/win and run the update again.' }
+  Ok 'Git installed'
+}
+
+# Run git in the ARTIFEX folder. Returns its output lines; the exit code is in $script:GitRc.
+function Invoke-Git {
+  $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try { $out = & $script:GitExe -C $RepoDir @args 2>&1 } finally { $ErrorActionPreference = $old }
+  $script:GitRc = $LASTEXITCODE
+  return @($out | ForEach-Object { "$_" })
+}
+
+function Invoke-Rebuild {
+  Step 'Rebuilding ARTIFEX'
+  $hint = ''
+  if (Test-Path $LastGoodFile) { $hint = ' If this started after an update, go back with: update-windows.cmd -Rollback' }
+  Invoke-WslScript $LinuxUser "cd $AppDir && ./setup.sh stop || true" -Silent | Out-Null
+  Copy-ToWsl
+  if ((Invoke-WslScript $LinuxUser "cd $AppDir && ./setup.sh rebuild") -ne 0) {
+    Fail "The rebuild failed; see the messages above.$hint"
+  }
+  Start-Artifex
+  if (-not (Wait-Console)) { Fail "ARTIFEX did not start after the rebuild. See: setup-windows.cmd -Logs.$hint" }
+  Ok "ARTIFEX is rebuilt and running at $Url"
+}
+
+# Update the code in this folder. Returns $true when the app needs rebuilding.
+function Update-Code {
+  Install-GitIfMissing
+  $changed = $false
+  if (-not (Test-Path (Join-Path $RepoDir '.git'))) {
+    Warn 'This folder came from a ZIP download, so it has no update history yet.'
+    Write-Host "    It will be connected to $ForkUrl (branch $ForkBranch) and its project files"
+    Write-Host '    replaced with that branch''s latest versions. Your ARTIFEX data, model and password'
+    Write-Host '    are not in this folder and are not touched.'
+    if ((Read-Host 'Continue? (y/n)') -ne 'y') { Write-Host 'Cancelled.'; exit 0 }
+    Invoke-Git init -q | Out-Null
+    Invoke-Git remote add origin $ForkUrl | Out-Null
+    $out = Invoke-Git fetch -q origin "+refs/heads/${ForkBranch}:refs/remotes/origin/$ForkBranch"
+    if ($script:GitRc -ne 0) { Fail "Couldn't download from ${ForkUrl}: $($out -join ' ')" }
+    $out = Invoke-Git reset -q --hard "origin/$ForkBranch"
+    if ($script:GitRc -ne 0) { Fail "Couldn't switch this folder to the branch: $($out -join ' ')" }
+    Invoke-Git branch -M $ForkBranch | Out-Null
+    Invoke-Git branch -q -u "origin/$ForkBranch" | Out-Null
+    Ok 'This folder is now connected and can update'
+    $changed = $true
+  }
+  $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+  if ($dirty.Count -gt 0) {
+    Warn 'These files were changed locally, and updating could overwrite them:'
+    $dirty | ForEach-Object { Write-Host "    $_" }
+    Fail 'Undo those changes (or commit them) and run the update again.'
+  }
+  $branch = @(Invoke-Git rev-parse --abbrev-ref HEAD)[0]
+  if ($branch -eq 'HEAD') { Fail 'This folder is not on a branch. Run: git checkout <branch>, then update again.' }
+  $prev = @(Invoke-Git rev-parse HEAD)[0]
+  if (-not (@(Invoke-Git remote) -contains 'upstream')) { Invoke-Git remote add upstream $UpstreamUrl | Out-Null }
+  Info 'Checking for updates'
+  Invoke-Git fetch -q origin | Out-Null
+  if ($script:GitRc -ne 0) { Warn "Couldn't fetch this setup branch; updating from the original project only." }
+  $out = Invoke-Git fetch -q upstream $UpstreamBranch
+  if ($script:GitRc -ne 0) { Fail "Couldn't reach ${UpstreamUrl}: $($out -join ' ')" }
+  # Merge commits need an author; use a neutral one if git has none configured.
+  $ident = @()
+  if (-not @(Invoke-Git config user.name)[0] -or -not @(Invoke-Git config user.email)[0]) {
+    $ident = @('-c', 'user.name=ARTIFEX updater', '-c', 'user.email=updater@localhost')
+  }
+  # First this setup branch (setup fixes), then the original project.
+  foreach ($src in @("origin/$branch", "upstream/$UpstreamBranch")) {
+    Invoke-Git rev-parse --verify -q $src | Out-Null
+    if ($script:GitRc -ne 0) { continue }
+    $out = Invoke-Git @ident merge --no-edit $src
+    if ($script:GitRc -ne 0) {
+      $conflicts = @(Invoke-Git diff --name-only --diff-filter=U | Where-Object { $_ })
+      Invoke-Git merge --abort | Out-Null
+      Invoke-Git reset -q --hard $prev | Out-Null
+      if ($conflicts.Count -gt 0) {
+        Warn "The update from $src clashes with the local setup changes in:"
+        $conflicts | ForEach-Object { Write-Host "    $_" }
+      } else {
+        Warn "Merging the update from $src failed: $($out | Select-Object -Last 1)"
+      }
+      Fail 'Nothing was changed, and ARTIFEX keeps running the current version.'
+    }
+  }
+  $now = @(Invoke-Git rev-parse HEAD)[0]
+  if ($now -ne $prev) {
+    Set-Content -Path $LastGoodFile -Value $prev -Encoding ASCII
+    Ok "Updated $($prev.Substring(0, 8)) -> $($now.Substring(0, 8)). New in this update:"
+    Invoke-Git log --no-merges '--format=    %s' "$prev..$now" | Select-Object -First 20 | ForEach-Object { Write-Host $_ }
+    $changed = $true
+  }
+  return $changed
+}
+
+# Run the rebuild with the script as it is now on disk, so fixes from the update apply at once.
+function Invoke-RebuildFromDisk {
+  try { Stop-Transcript | Out-Null } catch { }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Rebuild
+  exit $LASTEXITCODE
+}
+
 # --- management actions ---
-if ($Status -or $Start -or $Stop -or $Logs -or $Uninstall) {
+if ($Status -or $Start -or $Stop -or $Logs -or $Uninstall -or $Update -or $Rollback -or $Rebuild) {
   if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue) -or -not (Test-DistroExists)) {
     Fail "ARTIFEX is not installed. Run setup-windows.cmd first."
   }
-  if ($Status) {
+  if ($Update -or $Rollback -or $Rebuild) {
+    New-Item -ItemType Directory -Force -Path $DataRoot | Out-Null
+    try { Start-Transcript -Path $LogFile -Append | Out-Null } catch { }
+  }
+  if ($Rollback) {
+    Step 'Rolling back'
+    Install-GitIfMissing
+    $target = ''
+    if (Test-Path $LastGoodFile) { $target = ([string](Get-Content $LastGoodFile -TotalCount 1)).Trim() }
+    if (-not $target) { Fail 'No earlier version is recorded; rollback is available after an update.' }
+    $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+    if ($dirty.Count -gt 0) { Fail "Files were changed locally ($($dirty -join ', ')); undo them first." }
+    $out = Invoke-Git reset -q --hard $target
+    if ($script:GitRc -ne 0) { Fail "Couldn't go back to ${target}: $($out -join ' ')" }
+    Ok "Back on $($target.Substring(0, 8))"
+    Invoke-RebuildFromDisk
+  }
+  elseif ($Update) {
+    Step 'Updating the code'
+    if (Update-Code) { Invoke-RebuildFromDisk }
+    Ok 'ARTIFEX is already up to date.'
+  }
+  elseif ($Rebuild) {
+    Invoke-Rebuild
+    try { Stop-Transcript | Out-Null } catch { }
+  }
+  elseif ($Status) {
     if (Test-Console) { Ok "Running at $Url" } else { Warn "Not answering at $Url"; exit 1 }
   }
   elseif ($Start) {
@@ -575,47 +794,7 @@ if ($UseWindowsOllama) {
 Ok 'Linux environment configured'
 
 Step 'Copying ARTIFEX into it'
-# tar streams the files over stdin, so no Windows drive has to be mounted inside. The file
-# list is built here because Windows tar applies --exclude patterns to every folder level
-# (excluding "./artifex" also dropped cmd/artifex). Leftovers are skipped only at the top.
-$root = (Resolve-Path -LiteralPath $RepoDir).Path.TrimEnd('\')
-$skipTop = @('data', 'artifex', 'artifex.exe', 'config.json', 'dist', '.toolchain', '.artifex',
-             'server\webui\dist', 'web\out', 'web\.next')
-$files = New-Object System.Collections.Generic.List[string]
-$dirs = New-Object System.Collections.Generic.Stack[string]
-$dirs.Push($root)
-while ($dirs.Count -gt 0) {
-  foreach ($item in @(Get-ChildItem -LiteralPath $dirs.Pop() -Force)) {
-    $rel = $item.FullName.Substring($root.Length + 1)
-    if ($skipTop -contains $rel) { continue }
-    if ($item.PSIsContainer) {
-      if ($item.Name -eq 'node_modules') { continue }
-      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-      $dirs.Push($item.FullName)
-    } else {
-      $files.Add($rel.Replace('\', '/'))
-    }
-  }
-}
-$listFile = [IO.Path]::GetTempFileName()
-[IO.File]::WriteAllLines($listFile, $files.ToArray(), (New-Object Text.UTF8Encoding $false))
-Info "Copying $($files.Count) files"
-& cmd.exe /d /c "tar.exe -cf - -C `"$root`" -T `"$listFile`" | wsl.exe -d $Distro -u $LinuxUser --cd ~ -- tar --warning=no-unknown-keyword -xf - -C $AppDir"
-$copyRc = $LASTEXITCODE
-Remove-Item $listFile -Force -ErrorAction SilentlyContinue
-if ($copyRc -ne 0) { Fail 'Copying the files failed.' }
-# Catch an incomplete copy here rather than as a confusing build error later.
-if ((Invoke-WslScript $LinuxUser "test -f $AppDir/setup.sh && test -f $AppDir/cmd/artifex/main.go && test -f $AppDir/web/package.json" -Silent) -ne 0) {
-  Fail "The copy into the Linux environment is incomplete (setup.sh, cmd/artifex or web is missing). Re-extract the ZIP into a new folder and run setup again."
-}
-$rc = Invoke-WslScript $LinuxUser @"
-cd $AppDir
-# Windows checkouts can lose exec bits or gain CRLF line endings on shell scripts.
-find . -path ./web/node_modules -prune -o -name '*.sh' -type f -print0 | xargs -0 sed -i 's/\r$//'
-find . -path ./web/node_modules -prune -o -name '*.sh' -type f -print0 | xargs -0 chmod +x
-"@
-if ($rc -ne 0) { Fail 'Preparing the copied files failed.' }
-Ok "Copied to $AppDir"
+Copy-ToWsl
 
 Step 'Running setup inside Linux (builds everything; 10-30 minutes the first time)'
 $setupArgs = @('-y', '--mode', 'native', '--db', 'system', '--no-service', '--with-tools')

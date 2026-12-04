@@ -13,6 +13,9 @@
 #   ./setup.sh [options]           install / reinstall and start
 #   ./setup.sh status|start|stop|restart|logs   manage an existing install
 #   ./setup.sh run                 run in the foreground (used by the Windows autostart)
+#   ./setup.sh update [--force]    pull your branch and the original project, rebuild, restart
+#   ./setup.sh rollback            go back to the version before the last update
+#   ./setup.sh rebuild             rebuild and restart without changing the code
 #
 # Run ./setup.sh --help for all options. Re-running is safe: generated passwords
 # are reused from .artifex/state.env and nothing that exists is overwritten
@@ -84,6 +87,13 @@ ARTIFEX setup
 
 Usage: ./setup.sh [options]
        ./setup.sh status | start | stop | restart | logs
+       ./setup.sh update [--force] | rollback | rebuild
+
+Updates: "update" merges your git branch and the original project
+(github.com/sebastian93921/ARTIFEX), then rebuilds and restarts. Your database,
+settings, model and password are kept. If the update clashes with the setup
+changes, nothing is changed. "rollback" returns to the version before the last
+update. "rebuild" rebuilds the current code without updating it.
 
 Install modes:
   --mode docker          App and Postgres in Docker. Bundles the scanning tools
@@ -779,7 +789,8 @@ manage(){
         docker) docker compose up -d ;;
         "") die "Nothing installed yet; run ./setup.sh first" ;;
         foreground) die "This install is started by another supervisor (on Windows: setup-windows.cmd -Start)" ;;
-        *) native_stop; [ "${DB_MODE_SAVED:-}" = docker ] && docker start "$PG_CONTAINER" >/dev/null 2>&1 || true; native_start ;;
+        *) [ "$RUNNER" = nohup ] && NO_SERVICE=1
+           native_stop; [ "${DB_MODE_SAVED:-}" = docker ] && docker start "$PG_CONTAINER" >/dev/null 2>&1 || true; native_start ;;
       esac
       wait_health ;;
     logs) show_logs 200 ;;
@@ -787,9 +798,120 @@ manage(){
 }
 
 # ── main ───────────────────────────────────────────────────────────────────
+# ── updates ────────────────────────────────────────────────────────────────
+UPSTREAM_URL="https://github.com/sebastian93921/ARTIFEX.git"
+UPSTREAM_BRANCH="main"
+
+require_clean_checkout(){
+  have git || die "git is needed for updates. Install it with your package manager."
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || die "This folder isn't a git checkout, so it can't update. Get it with: git clone -b <branch> <repository URL>"
+  local dirty; dirty="$(git status --porcelain --untracked-files=no)"
+  if [ -n "$dirty" ]; then
+    warn "These files were changed locally, and updating could overwrite them:"
+    printf '%s\n' "$dirty" | sed 's/^/      /' >&2
+    die "Commit or undo those changes (git checkout -- <file>) and run the update again."
+  fi
+}
+
+update_code(){ # sets UPDATED=1 when new code was merged
+  UPDATED=0
+  require_clean_checkout
+  local branch prev ident=() src out conflicts
+  branch="$(git rev-parse --abbrev-ref HEAD)"
+  [ "$branch" != HEAD ] || die "Not on a branch; check out your branch (git checkout <branch>) first."
+  if ! git remote get-url upstream >/dev/null 2>&1; then
+    git remote add upstream "$UPSTREAM_URL"; info "Added the original project as git remote 'upstream'"
+  fi
+  prev="$(git rev-parse HEAD)"
+  info "Checking for updates"
+  if git remote get-url origin >/dev/null 2>&1; then
+    git fetch --quiet origin || warn "Couldn't fetch your branch from origin; updating from the original project only"
+  fi
+  git fetch --quiet upstream "$UPSTREAM_BRANCH" || die "Couldn't reach $UPSTREAM_URL"
+  # Merge commits need an author; use a neutral one if git has none configured.
+  if [ -z "$(git config user.name || true)" ] || [ -z "$(git config user.email || true)" ]; then
+    ident=(-c "user.name=ARTIFEX updater" -c "user.email=updater@localhost")
+  fi
+  # First your own branch (setup fixes), then the original project.
+  for src in "origin/$branch" "upstream/$UPSTREAM_BRANCH"; do
+    git rev-parse --verify -q "$src" >/dev/null || continue
+    if ! out="$(git ${ident[@]+"${ident[@]}"} merge --no-edit "$src" 2>&1)"; then
+      conflicts="$(git diff --name-only --diff-filter=U || true)"
+      git merge --abort >/dev/null 2>&1 || true
+      git reset --quiet --hard "$prev"
+      if [ -n "$conflicts" ]; then
+        warn "The update from $src clashes with the local setup changes in:"
+        printf '%s\n' "$conflicts" | sed 's/^/      /' >&2
+      else
+        warn "Merging the update from $src failed: $(printf '%s' "$out" | tail -n 1)"
+      fi
+      die "Nothing was changed, and ARTIFEX keeps running the current version."
+    fi
+  done
+  if [ "$(git rev-parse HEAD)" = "$prev" ]; then return 0; fi
+  save_state LAST_GOOD_COMMIT "$prev"
+  UPDATED=1
+  ok "Updated $(git rev-parse --short "$prev") -> $(git rev-parse --short HEAD). New in this update:"
+  git log --no-merges --format='      %s' "$prev..HEAD" | head -n 20
+}
+
+rebuild_and_restart(){
+  load_state
+  PORT="${SAVED_PORT:-8787}"; PROXY_PORT="${SAVED_PROXY_PORT:-8788}"; EXPOSE="${SAVED_EXPOSE:-0}"
+  BASE_URL="http://127.0.0.1:$PORT"
+  case "${RUNNER:-}" in
+    "") die "Nothing installed yet; run ./setup.sh first" ;;
+    docker)
+      step "Rebuilding"
+      docker compose up -d --build
+      wait_health; ok "ARTIFEX is rebuilt and running"; return 0 ;;
+  esac
+  step "Rebuilding"
+  ensure_go; ensure_node
+  SKIP_BUILD=0; build_native
+  case "$RUNNER" in
+    foreground) ok "Built. Its supervisor starts the new version (on Windows: update-windows.cmd does this)." ;;
+    *)
+      step "Restarting"
+      [ "$RUNNER" = nohup ] && NO_SERVICE=1
+      listen_addrs
+      native_stop
+      [ "${DB_MODE_SAVED:-}" = docker ] && docker start "$PG_CONTAINER" >/dev/null 2>&1 || true
+      native_start
+      wait_health; ok "ARTIFEX is rebuilt and running at $BASE_URL" ;;
+  esac
+}
+
+update_cmd(){
+  detect_platform; load_state
+  [ -n "${RUNNER:-}" ] || die "Nothing installed yet; run ./setup.sh first"
+  step "Updating the code"
+  update_code
+  if [ "$UPDATED" -eq 0 ]; then
+    ok "Already up to date"
+    [ "${1:-}" = --force ] || return 0
+  fi
+  # Rebuild with the freshly updated script, so its fixes apply right away.
+  exec "$ROOT/setup.sh" rebuild
+}
+
+rollback_cmd(){
+  detect_platform; load_state
+  [ -n "${LAST_GOOD_COMMIT:-}" ] || die "No earlier version is recorded; rollback is available after an update."
+  require_clean_checkout
+  step "Rolling back"
+  git reset --quiet --hard "$LAST_GOOD_COMMIT"
+  ok "Back on $(git rev-parse --short HEAD)"
+  exec "$ROOT/setup.sh" rebuild
+}
+
 case "${1:-}" in
   status|start|stop|restart|logs) manage "$1"; exit ;;
   run) run_foreground ;;
+  update) update_cmd "${2:-}"; exit ;;
+  rollback) rollback_cmd; exit ;;
+  rebuild) detect_platform; rebuild_and_restart; exit ;;
 esac
 
 while [ $# -gt 0 ]; do

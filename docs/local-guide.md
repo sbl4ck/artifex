@@ -315,11 +315,19 @@ tail -f artifex.log                     # backgrounded start.sh
 
 **Update**
 
-- In-app: **System configuration → Version and updates → Update** (downloads, verifies SHA256,
-  smoke-tests, swaps in, relaunches via `start.sh`; rolls back automatically on repeated failure).
-- Script: `./update.sh` (Docker rebuild or local rebuild).
-- Your data is preserved across updates — the `pgdata` volume, `./data`, and `./skills` stay put,
-  and the schema re-runs idempotently on start. Back up `./data` and the database before upgrading.
+- **Windows:** double-click `update-windows.cmd`. **Linux / macOS:** `./setup.sh update`.
+- It merges this setup branch and the original project (`sebastian93921/ARTIFEX`), then rebuilds
+  and restarts. It only rebuilds the app: your model choice, LLM settings, admin password,
+  database and findings are kept.
+- If the original project changed something that clashes with the setup work, the update stops,
+  names the files, and **changes nothing**; the current version keeps running.
+- It refuses to run over files you edited in the folder, so your edits are never overwritten.
+- Something wrong after an update? `update-windows.cmd -Rollback` (or `./setup.sh rollback`)
+  returns to the version before it.
+- On Windows, a folder that came from a ZIP download is connected to the branch on the first
+  update (it asks first, and installs Git for Windows if needed).
+- Database changes apply on their own when the new version starts. Back up important findings
+  before big updates anyway, because a rollback doesn't undo database changes.
 
 ---
 

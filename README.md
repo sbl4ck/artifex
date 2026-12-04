@@ -249,6 +249,18 @@ ARTIFEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 > `CREATE INDEX IF NOT EXISTS`), so "restart is migrate." Still, back up `./data` and the database
 > before upgrading.
 
+### Option 0: installs made with the setup scripts
+
+Updates pull this setup branch (`amd-gpu-artifex-deez-nutz`) **and** the original project
+(`sebastian93921/ARTIFEX`), rebuild, and restart. Your database, settings, model and password are
+kept. If the original project changes something that clashes with the setup work, the update stops
+and **nothing is changed**.
+
+- **Windows:** double-click **`update-windows.cmd`**. A folder that came from a ZIP download is
+  connected to the branch the first time (it asks first). To go back to the version before the last
+  update: `update-windows.cmd -Rollback`.
+- **Linux / macOS:** `./setup.sh update`, and `./setup.sh rollback` to go back.
+
 ### Option 1: Docker Compose (manual)
 
 ```bash
