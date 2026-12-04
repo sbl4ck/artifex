@@ -306,6 +306,8 @@ export const api = {
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  resumeTask: (id: string) =>
+    post<{ id: string; queued: boolean; status: string; reopened: number }>(`/tasks/${id}/resume`),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
@@ -442,6 +444,17 @@ export const api = {
     });
     if (!r.ok) throw new Error(swt("interface.m2415", { p0: r.status }));
     return r.json() as Promise<{ uploaded: number }>;
+  },
+  // workspaceBlobUrl resolves an inline workspace image to a blob URL; callers
+  // cache and revoke it.
+  workspaceBlobUrl: async (path: string) => {
+    if (MOCK) throw new Error(swt("interface.m2416", { p0: path }));
+    const token = getToken();
+    const r = await fetch(`/api/workspace/download?inline=1&path=${encodeURIComponent(path)}`, {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!r.ok) throw new Error(swt("interface.m2417", { p0: r.status }));
+    return URL.createObjectURL(await r.blob());
   },
   workspaceDownload: async (path: string) => {
     let blob: Blob;

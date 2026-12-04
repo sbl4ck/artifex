@@ -289,7 +289,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string, langs ...locale.Lan
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "", langs...) + workerArtifactSpec(runDir, langs...)
+	return body + workerTrafficBlock(caCert != "", langs...) + workerArtifactSpec(runDir, langs...) + opsecBlock(langs...)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -400,6 +400,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// in the startup user message; it can safely become stale or be compacted away.
 	// Engine-created per-intent directory: <workDir>/tasks/<taskID>/i<intentID>.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	ctx = WithBrowserShots(ctx, w.workDir, runDir)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})

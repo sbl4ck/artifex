@@ -302,7 +302,7 @@ const plannerDefaultTmpl = "You are the planner in an authorized penetration-tes
 
 func plannerSystem(goal, dataDir, workDir string, langs ...locale.Lang) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()}, langs...)
-	return body + artifactSpec(workDir, langs...)
+	return body + artifactSpec(workDir, langs...) + opsecBlock(langs...)
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -350,6 +350,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// Create this task's working directory: <workDir>/tasks/<taskID>.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	ctx = WithBrowserShots(ctx, p.workDir, taskDir)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir, locale.FromContext(ctx))
 	if p.wantConstraints() {

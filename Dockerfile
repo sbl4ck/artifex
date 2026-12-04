@@ -21,7 +21,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -tags embedui -
 FROM python:3.12-slim-bookworm
 # Runtime tools and Node 20 for Playwright. Browser installation occurs at build time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
+      ca-certificates ripgrep curl wget vim git jq unzip libatomic1 \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
     && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
@@ -30,10 +30,16 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+# Stealth browser engine (optional, selected at runtime): patchright's
+# anti-detect Chromium build; no vendor key required.
+RUN python3 -m pip install --no-cache-dir patchright playwright \
+    && patchright install chromium
 WORKDIR /app
 COPY --from=backend /artifex /app/artifex
 # The supervisor forwards SIGTERM and restarts after a self-update.
 COPY start.sh /app/start.sh
+COPY browser_engine/ /app/browser_engine/
+COPY scripts/browser_engine_smoke.py /app/scripts/browser_engine_smoke.py
 RUN chmod +x /app/artifex /app/start.sh
 COPY skills/ /app/skills/
 COPY LICENSE /app/LICENSE

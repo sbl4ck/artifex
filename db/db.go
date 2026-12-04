@@ -257,17 +257,35 @@ ON CONFLICT (agent_id, var_name) DO UPDATE SET
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
-	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (users
-	// enable it when needed), no proxy by default. The traffic-capture toggle injects/strips
-	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
-	// Insert only if absent so we never clobber user edits (args/env/enabled/
-	// visibility) on restart.
+	// Seed the built-in browser (Playwright) MCP once — ENABLED by default with
+	// visibility for the pentest agents, no proxy by default. The traffic-capture
+	// toggle injects/strips the recording proxy + CA at runtime
+	// (server.Manager.syncBrowserMCPProxy). Insert only if absent so we never
+	// clobber user edits (args/env/enabled/visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', 'npx', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
 		`["@playwright/mcp","--headless"]`); err != nil {
 		return locale.Errorf("seed browser mcp: %w", err)
+	}
+	if _, err := d.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, enabled)
+SELECT a.id, 'mcp', m.id, true FROM agents a, mcp_servers m
+WHERE a.key IN ('worker','planner','mainagent','pentest') AND m.name='browser'
+ON CONFLICT DO NOTHING`); err != nil {
+		return locale.Errorf("seed browser mcp visibility: %w", err)
+	}
+	// The insert above is a no-op on databases that already have a browser row,
+	// including installations seeded before the browser MCP became default-on:
+	// those keep enabled=false and agents never see the browser tools. Enable it
+	// once, guarded by a settings flag so a later user opt-out is respected. New
+	// installs already get enabled=true from the insert.
+	if v, _, _ := d.GetSetting("browser_mcp_default_v1"); v != "true" {
+		if _, err := d.Exec(`UPDATE mcp_servers SET enabled=true WHERE name='browser' AND enabled=false`); err != nil {
+			return locale.Errorf("enable default browser mcp: %w", err)
+		}
+		_ = d.SetSetting("browser_mcp_default_v1", "true")
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
 	// disabled) is seeded directly in schema.sql §F so a raw `psql < schema.sql` init
