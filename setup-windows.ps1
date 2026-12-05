@@ -77,7 +77,10 @@ param(
   # Rebuild and restart the current code without updating it.
   [switch]$Rebuild,
   # Internal: set when setup resumes after the restart that installing WSL may need.
-  [switch]$Resumed
+  [switch]$Resumed,
+  # Internal: set when the updater re-runs its newest version from a temporary copy.
+  [switch]$Bootstrapped,
+  [string]$RepoPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,6 +91,7 @@ $LinuxUser   = 'artifex'
 $AppDir      = "/home/$LinuxUser/artifex"
 $Url         = 'http://127.0.0.1:8787'
 $RepoDir     = $PSScriptRoot
+if ($RepoPath) { $RepoDir = $RepoPath }   # the updater's temporary copy lives outside the folder
 $DataRoot    = Join-Path $env:LOCALAPPDATA 'ARTIFEX'
 $CredFile    = Join-Path $DataRoot 'credentials.txt'
 $StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'ARTIFEX.lnk'
@@ -515,6 +519,26 @@ function Update-Code {
     Ok 'This folder is now connected and can update'
     $changed = $true
   }
+  # Run the newest updater from the setup branch before any checks, so a fix to the updater
+  # itself applies right away instead of only after an update it might refuse to do.
+  if (-not $Bootstrapped) {
+    $branchNow = @(Invoke-Git rev-parse --abbrev-ref HEAD)[0]
+    Invoke-Git fetch -q origin | Out-Null
+    $latest = @(Invoke-Git show "origin/${branchNow}:setup-windows.ps1")
+    if ($script:GitRc -eq 0 -and $latest.Count -gt 100) {
+      $current = @(Get-Content -LiteralPath (Join-Path $RepoDir 'setup-windows.ps1'))
+      if (($latest -join "`n") -ne ($current -join "`n")) {
+        Info 'Getting the newest version of the updater first'
+        $tmp = Join-Path $env:TEMP 'artifex-setup-latest.ps1'
+        [IO.File]::WriteAllText($tmp, ($latest -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
+        try { Stop-Transcript | Out-Null } catch { }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmp -Update -Bootstrapped -RepoPath $RepoDir
+        $code = $LASTEXITCODE
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        exit $code
+      }
+    }
+  }
   $status = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
   # Files missing from the folder (often removed by antivirus) are not edits that could be lost.
   $missing = @($status | Where-Object { $_ -match '^ D ' })
@@ -572,7 +596,7 @@ function Update-Code {
 # Run the rebuild with the script as it is now on disk, so fixes from the update apply at once.
 function Invoke-RebuildFromDisk {
   try { Stop-Transcript | Out-Null } catch { }
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Rebuild
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoDir 'setup-windows.ps1') -Rebuild
   exit $LASTEXITCODE
 }
 
