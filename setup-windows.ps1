@@ -509,6 +509,7 @@ function Update-Code {
     Write-Host '    are not in this folder and are not touched.'
     if ((Read-Host 'Continue? (y/n)') -ne 'y') { Write-Host 'Cancelled.'; exit 0 }
     Invoke-Git init -q | Out-Null
+    Invoke-Git config core.autocrlf false | Out-Null
     Invoke-Git remote add origin $ForkUrl | Out-Null
     $out = Invoke-Git fetch -q origin "+refs/heads/${ForkBranch}:refs/remotes/origin/$ForkBranch"
     if ($script:GitRc -ne 0) { Fail "Couldn't download from ${ForkUrl}: $($out -join ' ')" }
@@ -539,13 +540,7 @@ function Update-Code {
       }
     }
   }
-  $status = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
-  # Files missing from the folder (often removed by antivirus) are not edits that could be lost.
-  $missing = @($status | Where-Object { $_ -match '^ D ' })
-  $dirty = @($status | Where-Object { $_ -notmatch '^ D ' })
-  if ($missing.Count -gt 0) {
-    Warn "$($missing.Count) project file(s) are missing from this folder (antivirus may have removed them); continuing."
-  }
+  $dirty = @(Get-LocalEdits)
   if ($dirty.Count -gt 0) {
     Warn 'These files were changed locally, and updating could overwrite them:'
     $dirty | ForEach-Object { Write-Host "    $_" }
@@ -594,6 +589,33 @@ function Update-Code {
 }
 
 # Run the rebuild with the script as it is now on disk, so fixes from the update apply at once.
+# Local edits that an update could overwrite. Files that differ only in line endings (which
+# happens when two Git setups with different settings touch the folder) are not edits: they are
+# restored. Files missing from the folder (often removed by antivirus) are reported, not blocking.
+function Get-LocalEdits {
+  # Pin line endings for this folder, so results don't depend on how Git was installed.
+  Invoke-Git config core.autocrlf false | Out-Null
+  $status = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+  $missing = @($status | Where-Object { $_ -match '^ D ' })
+  $modified = @($status | Where-Object { $_ -notmatch '^ D ' })
+  if ($modified.Count -gt 0) {
+    $real = @(Invoke-Git diff --ignore-cr-at-eol --numstat --diff-filter=M | Where-Object { $_ -and $_ -notmatch '^0\s+0\s' })
+    if ($real.Count -eq 0) {
+      Info "$($modified.Count) file(s) differ only in line endings, which is not a real change; restoring them."
+      Invoke-Git reset -q --hard HEAD | Out-Null
+      $status = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+      $missing = @($status | Where-Object { $_ -match '^ D ' })
+      $modified = @()
+    } else {
+      $modified = @($real | ForEach-Object { ' M ' + ($_ -split "`t")[2] })
+    }
+  }
+  if ($missing.Count -gt 0) {
+    Warn "$($missing.Count) project file(s) are missing from this folder (antivirus may have removed them); continuing."
+  }
+  return $modified
+}
+
 function Invoke-RebuildFromDisk {
   try { Stop-Transcript | Out-Null } catch { }
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoDir 'setup-windows.ps1') -Rebuild
@@ -615,7 +637,7 @@ if ($Status -or $Start -or $Stop -or $Logs -or $Uninstall -or $Update -or $Rollb
     $target = ''
     if (Test-Path $LastGoodFile) { $target = ([string](Get-Content $LastGoodFile -TotalCount 1)).Trim() }
     if (-not $target) { Fail 'No earlier version is recorded; rollback is available after an update.' }
-    $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ -and $_ -notmatch '^ D ' })
+    $dirty = @(Get-LocalEdits)
     if ($dirty.Count -gt 0) { Fail "Files were changed locally ($($dirty -join ', ')); undo them first." }
     $out = Invoke-Git reset -q --hard $target
     if ($script:GitRc -ne 0) { Fail "Couldn't go back to ${target}: $($out -join ' ')" }
