@@ -403,11 +403,28 @@ function Copy-ToWsl {
   }
   $listFile = [IO.Path]::GetTempFileName()
   [IO.File]::WriteAllLines($listFile, $files.ToArray(), (New-Object Text.UTF8Encoding $false))
+  $errFile = [IO.Path]::GetTempFileName()
   Info "Copying $($files.Count) files"
-  & cmd.exe /d /c "tar.exe -cf - -C `"$root`" -T `"$listFile`" | wsl.exe -d $Distro -u $LinuxUser --cd ~ -- tar --warning=no-unknown-keyword -xf - -C $AppDir"
+  & cmd.exe /d /c "tar.exe -cf - -C `"$root`" -T `"$listFile`" 2>`"$errFile`" | wsl.exe -d $Distro -u $LinuxUser --cd ~ -- tar --warning=no-unknown-keyword -xf - -C $AppDir"
   $copyRc = $LASTEXITCODE
-  Remove-Item $listFile -Force -ErrorAction SilentlyContinue
-  if ($copyRc -ne 0) { Fail 'Copying the files failed.' }
+  $tarErrors = @(Get-Content $errFile -ErrorAction SilentlyContinue | Where-Object { $_ -and $_ -notmatch 'Error exit delayed' })
+  Remove-Item $listFile, $errFile -Force -ErrorAction SilentlyContinue
+  if ($copyRc -ne 0) { Fail "Copying the files failed. $($tarErrors | Select-Object -First 3)" }
+  if ($tarErrors.Count -gt 0) {
+    # Usually antivirus refusing to let files be read; Windows tar reports that as "Invalid argument".
+    $unread = @($tarErrors | ForEach-Object { if ($_ -match "Couldn't open (.+?): ") { $Matches[1] } })
+    Warn "Windows didn't allow $($tarErrors.Count) file(s) to be read, so they were not copied:"
+    $tarErrors | Select-Object -First 8 | ForEach-Object { Write-Host "    $($_ -replace '^tar(\.exe)?: ', '')" }
+    $unreadFile = Join-Path $DataRoot 'unreadable-files.txt'
+    Set-Content -Path $unreadFile -Value $tarErrors -Encoding UTF8
+    if ($tarErrors.Count -gt 8) { Write-Host "    ...and $($tarErrors.Count - 8) more, all listed in $unreadFile" }
+    if (@($unread | Where-Object { $_ -like 'skills/*' }).Count -gt 0) {
+      Write-Host '    These are reference notes for the agents'' skills that describe attack techniques.'
+      Write-Host '    Antivirus software (Windows Security, Malwarebytes...) often blocks text like this.'
+      Write-Host '    ARTIFEX works without them. To include them, allow this folder in your antivirus,'
+      Write-Host '    then run: setup-windows.cmd -Rebuild'
+    }
+  }
   # Catch an incomplete copy here rather than as a confusing build error later.
   if ((Invoke-WslScript $LinuxUser "test -f $AppDir/setup.sh && test -f $AppDir/cmd/artifex/main.go && test -f $AppDir/web/package.json" -Silent) -ne 0) {
     Fail 'The copy into the Linux environment is incomplete (setup.sh, cmd/artifex or web is missing). Re-extract the ZIP into a new folder and run setup again.'
@@ -498,7 +515,13 @@ function Update-Code {
     Ok 'This folder is now connected and can update'
     $changed = $true
   }
-  $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+  $status = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+  # Files missing from the folder (often removed by antivirus) are not edits that could be lost.
+  $missing = @($status | Where-Object { $_ -match '^ D ' })
+  $dirty = @($status | Where-Object { $_ -notmatch '^ D ' })
+  if ($missing.Count -gt 0) {
+    Warn "$($missing.Count) project file(s) are missing from this folder (antivirus may have removed them); continuing."
+  }
   if ($dirty.Count -gt 0) {
     Warn 'These files were changed locally, and updating could overwrite them:'
     $dirty | ForEach-Object { Write-Host "    $_" }
@@ -568,7 +591,7 @@ if ($Status -or $Start -or $Stop -or $Logs -or $Uninstall -or $Update -or $Rollb
     $target = ''
     if (Test-Path $LastGoodFile) { $target = ([string](Get-Content $LastGoodFile -TotalCount 1)).Trim() }
     if (-not $target) { Fail 'No earlier version is recorded; rollback is available after an update.' }
-    $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ })
+    $dirty = @(Invoke-Git status --porcelain --untracked-files=no | Where-Object { $_ -and $_ -notmatch '^ D ' })
     if ($dirty.Count -gt 0) { Fail "Files were changed locally ($($dirty -join ', ')); undo them first." }
     $out = Invoke-Git reset -q --hard $target
     if ($script:GitRc -ne 0) { Fail "Couldn't go back to ${target}: $($out -join ' ')" }
